@@ -1,7 +1,9 @@
 # Plugin manager
 
-This plugin ships with Kerniq. It searches GitHub for other plugins, checks that a folder is a complete plugin, installs it, removes it, and shows when an installed copy is older than its source.
+This plugin ships with Kerniq. It searches GitHub for other plugins, installs one, and updates an installed copy.
+
+The model can call `plugin_search`, `plugin_install`, and `plugin_update`. It cannot remove a plugin and it cannot turn a plugin on or off. `plugin_update` only reports unless `apply` is true.
 
 Search looks for the words you type plus `kerniq plugin` in the repository name, description, and README. A GitHub topic is not enough.
 
-Its own tools are not offered to the model. Use Plugins in Kerniq settings, or `kerniq plugins check`, `kerniq plugins install`, `kerniq plugins updates`, and `kerniq plugins remove`.
+Removal stays in Plugins settings and in `kerniq plugins remove`.

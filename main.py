@@ -51,6 +51,9 @@ def _safe_name(name: str) -> str:
 
 
 class SearchPluginsTool(Tool):
+    def __init__(self) -> None:
+        self.main_pool = True
+
     @property
     def tool_id(self) -> str:
         return "plugin_search_github"
@@ -95,6 +98,10 @@ class SearchPluginsTool(Tool):
     def category(self) -> str:
         return "plugins"
 
+    @property
+    def risk_level(self) -> str:
+        return "low"
+
     async def execute(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         from Kerniq.plugins.distribution import search_repositories
 
@@ -125,6 +132,9 @@ class SearchPluginsTool(Tool):
 
 
 class InstallPluginTool(Tool):
+    def __init__(self) -> None:
+        self.main_pool = True
+
     @property
     def tool_id(self) -> str:
         return "plugin_install_github"
@@ -437,15 +447,136 @@ def _security_scan(root: Path) -> Dict[str, Any]:
     }
 
 
+def _plugin_matches(row: Dict[str, Any], wanted: str) -> bool:
+    names = {
+        str(row.get("plugin_id") or "").lower(),
+        str(row.get("name") or "").lower(),
+        str(row.get("plugin_id") or "").lower().removeprefix("plugin_"),
+    }
+    flat = wanted.replace("-", "_")
+    return wanted in names or flat in names or flat in {name.replace("-", "_") for name in names}
+
+
+def _plugin_line(row: Dict[str, Any]) -> str:
+    name = row.get("plugin_id") or row.get("name") or "?"
+    if row.get("error"):
+        return f"{name}: {row['error']}"
+    if row.get("update"):
+        return f"{name}: {row.get('version') or '?'} -> {row.get('remote') or '?'}"
+    return f"{name}: {row.get('note') or 'up to date'}"
+
+
+class UpdatePluginsTool(Tool):
+    def __init__(self) -> None:
+        self.main_pool = True
+
+    @property
+    def tool_id(self) -> str:
+        return "plugin_update"
+
+    @property
+    def name(self) -> str:
+        return "plugin_update"
+
+    @property
+    def display_phrase(self) -> str:
+        return "plugin updates"
+
+    def plan_membership_default(self) -> bool:
+        return True
+
+    @property
+    def description(self) -> str:
+        return (
+            "Check installed plugins for a newer release, or install those updates. "
+            "Pass plugin to limit the check to one id or folder name. "
+            "Set apply to true to install. Without apply, this only reports. "
+            "This does not remove a plugin and does not turn a plugin on or off."
+        )
+
+    @property
+    def input_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "plugin": {
+                    "type": "string",
+                    "description": "Plugin id or folder. Omit it to look at every installed plugin.",
+                },
+                "apply": {
+                    "type": "boolean",
+                    "description": "True installs the newer releases. False only reports them.",
+                    "default": False,
+                },
+            },
+        }
+
+    @property
+    def category(self) -> str:
+        return "plugins"
+
+    async def execute(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
+        from Kerniq.devtools.update_check import apply_plugin_release
+        from Kerniq.plugins.distribution import check_updates
+
+        wanted = str((arguments or {}).get("plugin") or "").strip().lower()
+        apply = bool((arguments or {}).get("apply", False))
+        rows = check_updates()
+        if wanted:
+            rows = [row for row in rows if _plugin_matches(row, wanted)]
+            if not rows:
+                return ToolResult(
+                    tool_call_id=arguments.get("tool_call_id", ""),
+                    tool_id=self.tool_id,
+                    status="error",
+                    success=False,
+                    error=f"Plugin not found: {wanted}",
+                    human_readable=f"Plugin not found: {wanted}",
+                )
+        pending = [row for row in rows if row.get("update")]
+        if not apply:
+            lines = [_plugin_line(row) for row in rows]
+            return ToolResult(
+                tool_call_id=arguments.get("tool_call_id", ""),
+                tool_id=self.tool_id,
+                status="success",
+                output={"plugins": rows, "updates": len(pending)},
+                human_readable="\n".join(lines) if lines else "No plugins.",
+            )
+        if not pending:
+            return ToolResult(
+                tool_call_id=arguments.get("tool_call_id", ""),
+                tool_id=self.tool_id,
+                status="success",
+                output={"plugins": rows, "updated": []},
+                human_readable="Already up to date.",
+            )
+        updated = []
+        failed = []
+        for row in pending:
+            ok, message = apply_plugin_release(row)
+            (updated if ok else failed).append({"plugin": row.get("plugin_id"), "message": message})
+        text = "\n".join(item["message"] for item in updated + failed)
+        return ToolResult(
+            tool_call_id=arguments.get("tool_call_id", ""),
+            tool_id=self.tool_id,
+            status="success" if not failed else "error",
+            success=not failed,
+            output={"updated": updated, "failed": failed},
+            human_readable=text or "No updates installed.",
+            error="" if not failed else "One or more plugin updates failed.",
+        )
+
+
 class PluginImpl(Plugin):
     def __init__(self) -> None:
         self._manifest = PluginManifest(
-            plugin_id="plugin_plugin_manager",
+            plugin_id="plugin_manager",
             name="Plugin Manager",
-            version="1.0.0",
+            version="1.0.1",
             api_version="1.0",
             entry_point="main.PluginImpl",
-            description="Search/install/remove/scan plugins from GitHub",
+            description="Search, install, and update plugins. The model cannot remove or toggle them.",
             capabilities=["tools"],
             author="Kerniq",
             license="MIT",
@@ -457,21 +588,21 @@ class PluginImpl(Plugin):
         return self._manifest
 
     async def initialize(self, context: PluginContext) -> bool:
+        offered = (SearchPluginsTool, InstallPluginTool, UpdatePluginsTool)
         for tool in (
             SearchPluginsTool(),
             InstallPluginTool(),
+            UpdatePluginsTool(),
             RemovePluginTool(),
             SecurityScanPluginTool(),
             ListInstalledPluginsTool(),
         ):
-            tool._agent_visible = False
             try:
-                context.register_tool(tool)
+                context.register_tool(tool, expose_to_agent=isinstance(tool, offered))
             except ValueError:
-                # already registered
                 pass
         if context.logger:
-            context.logger.info("Plugin Manager initialized (search/install/remove/scan)")
+            context.logger.info("Plugin Manager initialized (search/install/update)")
         return True
 
     async def shutdown(self) -> None:
